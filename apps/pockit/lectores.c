@@ -13,6 +13,9 @@
  *    últimos que has abierto. Se escribe donde lo lee el lector: books.db (Tags) y
  *    explorer-3.db (books_settings), así que el libro se abre en esa página.
  *  - Gana el más reciente. Lo que trae no se vuelve a subir.
+ *  - Subrayados: con crosspoint-sync, los tuyos (con su nota y su color) van a tu cuenta, donde los
+ *    ven tus otros lectores y pockit.yous.dev. Los que borras aquí se borran allí. Solo suben: lo que
+ *    subrayas en otro lector no se escribe en el PocketBook.
  */
 #ifndef KOSYNC_TEST
 #include "inkview.h"
@@ -42,6 +45,7 @@
 #define KS_STATE KS_DIR "/lectores.tsv"   /* qué se subió y qué se trajo de cada libro */
 #define KS_LAST KS_DIR "/lectores-ultima.txt"
 #define KS_DAYS KS_DIR "/lectores-dias.txt"     /* días leídos en cualquiera de tus lectores, según el servidor */
+#define KS_MARKS KS_DIR "/lectores-subrayados.tsv"   /* subrayados subidos: id, libro y MD5 de cómo estaban */
 #define KS_BOOKSDB FLASHDIR "/system/config/books.db"
 #define KS_EXPLORER FLASHDIR "/system/explorer-3/explorer-3.db"
 #define KS_HDR "/tmp/pk-lectores-cabecera.txt"
@@ -153,7 +157,7 @@ static int ks_cfg(KsCfg *c)
 
 int lectores_configured(void) { KsCfg c; return ks_cfg(&c); }
 
-void lectores_unlink(void) { remove(KS_CFG); remove(KS_STATE); remove(KS_LAST); remove(KS_DAYS); }
+void lectores_unlink(void) { remove(KS_CFG); remove(KS_STATE); remove(KS_LAST); remove(KS_DAYS); remove(KS_MARKS); }
 
 /* ---------- HTTP (curl, como Dropbox y la IA) ---------- */
 /* Devuelve el código HTTP (respuesta en KS_OUT), o -<código de curl> si no llegó al servidor. */
@@ -339,6 +343,188 @@ static int ks_push(const KsCfg *c, KsBook *b)
     md5_str(b->cfi, b->synced);
     b->moved = 0;
     return 200;
+}
+
+/* ---------- subrayados ---------- */
+typedef struct { char id[40], doc[33], h[33]; int seen; } KsMark;
+typedef struct { char doc[33]; JBuf j; int n; } KsBatch;
+
+/* El texto de {"text": …} (o el valor tal cual si no es JSON), sin las etiquetas HTML de las notas. */
+static char *ks_plain(const char *v, int is_json)
+{
+    char *raw;
+    if (is_json) {
+        int len = (int)strlen(v), cap = 16 + len / 4;
+        JTok *t = malloc(cap * sizeof *t);
+        int k = json_parse(v, len, t, cap), x = k > 0 ? json_key(v, t, k, 0, "text") : -1;
+        raw = x >= 0 ? json_strdup(v, &t[x]) : strdup("");
+        free(t);
+    } else raw = strdup(v);
+    char *w = raw;
+    for (const char *r = raw; *r; ) {
+        if (*r == '<') {
+            if (!strncasecmp(r, "<br", 3) || !strncasecmp(r, "</div", 5) || !strncasecmp(r, "</p", 3)) { if (w > raw && w[-1] != '\n') *w++ = '\n'; }
+            while (*r && *r != '>') r++;
+            if (*r) r++;
+            continue;
+        }
+        if (*r == '&') {
+            static const char *ENT[][2] = { { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&#39;", "'" }, { "&nbsp;", " " } };
+            int done = 0;
+            for (int i = 0; i < 6 && !done; i++) { size_t l = strlen(ENT[i][0]); if (!strncmp(r, ENT[i][0], l)) { *w++ = ENT[i][1][0]; r += l; done = 1; } }
+            if (done) continue;
+        }
+        *w++ = *r++;
+    }
+    *w = 0;
+    while (w > raw && (w[-1] == '\n' || w[-1] == ' ')) *--w = 0;
+    char *b = raw;
+    while (*b == '\n' || *b == ' ') b++;
+    memmove(raw, b, strlen(b) + 1);
+    return raw;
+}
+
+static KsBatch *ks_batch(KsBatch **bs, int *nb, const char *doc)
+{
+    for (int i = 0; i < *nb; i++) if (!strcmp((*bs)[i].doc, doc) && (*bs)[i].n < 50) return &(*bs)[i];
+    *bs = realloc(*bs, (*nb + 1) * sizeof **bs);
+    KsBatch *b = &(*bs)[(*nb)++];
+    memset(b, 0, sizeof *b);
+    snprintf(b->doc, sizeof b->doc, "%s", doc);
+    jb_cat(&b->j, "{\"items\":[");
+    return b;
+}
+
+/* Sube los subrayados nuevos o cambiados y borra en tu cuenta los que ya no están. Devuelve cuántos. */
+static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
+{
+    KsMark *m = NULL;
+    int nm = 0, cap = 0;
+    FILE *f = fopen(KS_MARKS, "r");
+    char line[200];
+    while (f && fgets(line, sizeof line, f)) {
+        if (nm == cap) { cap = cap ? cap * 2 : 64; m = realloc(m, cap * sizeof *m); }
+        memset(&m[nm], 0, sizeof *m);
+        if (sscanf(line, "%39s\t%32s\t%32s", m[nm].id, m[nm].doc, m[nm].h) == 3) nm++;
+    }
+    if (f) fclose(f);
+    int prev = nm;
+
+    const char *sql =
+        "select i.ParentID, i.State, "
+        "(select t.Val from Tags t join TagNames n on n.OID = t.TagID where t.ItemID = i.OID and n.TagName = 'bm.type'), "
+        "(select t.Val from Tags t join TagNames n on n.OID = t.TagID where t.ItemID = i.OID and n.TagName = 'bm.quotation'), "
+        "(select t.Val from Tags t join TagNames n on n.OID = t.TagID where t.ItemID = i.OID and n.TagName = 'bm.note'), "
+        "(select t.Val from Tags t join TagNames n on n.OID = t.TagID where t.ItemID = i.OID and n.TagName = 'bm.book_mark'), "
+        "(select t.Val from Tags t join TagNames n on n.OID = t.TagID where t.ItemID = i.OID and n.TagName = 'bm.color') "
+        "from Items i where i.TypeID = 4";
+    sqlite3_stmt *st;
+    if (sq.prepare(books, sql, -1, &st, NULL)) { free(m); return 0; }
+    KsBatch *bs = NULL;
+    int nb = 0;
+    char (*pend)[2][40] = NULL;   /* por cada línea de lote: id y nuevo MD5 ("" = borrado) */
+    char (*pdoc)[33] = NULL;
+    int *pbat = NULL, np = 0;
+    while (sq.step(st) == SQ_ROW) {
+        long parent = sq.integer(st, 0);
+        int gone = sq.integer(st, 1) == 2;   /* el lector deja los borrados con State 2 */
+        const char *type = sq_col(st, 2), *quote = sq_col(st, 3), *note = sq_col(st, 4), *anchor = sq_col(st, 5), *color = sq_col(st, 6);
+        if (strcmp(type, "highlight") && strcmp(type, "note")) continue;
+        if (strstr(anchor, "\"translation\"") || strstr(note, "\"context\"")) continue;   /* palabras del diccionario */
+        KsBook *b = NULL;
+        for (int i = 0; i < nbk && !b; i++) if (bk[i].oid == parent) b = &bk[i];
+        if (!b) continue;
+        char *text = ks_plain(quote, 1);
+        if (!text[0] || strlen(text) > 4000) { free(text); continue; }
+        long created = 0;
+        const char *cr = strstr(anchor, "\"created\"");
+        if (cr && (cr = strchr(cr, ':'))) created = atol(cr + 1);
+        char *nt = note[0] ? ks_plain(note, note[0] == '{') : strdup("");
+        if (strlen(nt) > 4000) nt[4000] = 0;
+        char key[4200], id[40], hex[33], h[33];
+        snprintf(key, sizeof key, "%ld\t%s", created, text);
+        md5_str(key, hex);
+        snprintf(id, sizeof id, "pb-%s", hex);
+        snprintf(key, sizeof key, "%s\x1f%s\x1f%s", text, nt, color);
+        md5_str(key, h);
+        KsMark *old = NULL;
+        for (int i = 0; i < prev && !old; i++) if (!strcmp(m[i].id, id)) old = &m[i];
+        if (old) old->seen = 1;
+        int send = gone ? old != NULL : !old || strcmp(old->h, h);
+        if (send) {
+            KsBatch *bt = ks_batch(&bs, &nb, b->doc);
+            if (bt->n++) jb_cat(&bt->j, ",");
+            jb_cat(&bt->j, "{\"id\":"); jb_str(&bt->j, id);
+            if (gone) jb_cat(&bt->j, ",\"deleted\":1}");
+            else {
+                int spine = 0;
+                const char *cf = strstr(quote, "epubcfi(/6/");
+                if (cf) { spine = atoi(cf + 11) / 2 - 1; if (spine < 0) spine = 0; }
+                char num[64];
+                snprintf(num, sizeof num, ",\"spine\":%d,\"created_at\":%ld,\"text\":", spine, created);
+                jb_cat(&bt->j, num); jb_str(&bt->j, text);
+                jb_cat(&bt->j, ",\"note\":"); if (nt[0]) jb_str(&bt->j, nt); else jb_cat(&bt->j, "null");
+                if (color[0]) { jb_cat(&bt->j, ",\"color\":"); jb_str(&bt->j, color); }
+                jb_cat(&bt->j, "}");
+            }
+            pend = realloc(pend, (np + 1) * sizeof *pend);
+            pdoc = realloc(pdoc, (np + 1) * sizeof *pdoc);
+            pbat = realloc(pbat, (np + 1) * sizeof *pbat);
+            pbat[np] = (int)(bt - bs);
+            snprintf(pend[np][0], 40, "%s", id);
+            snprintf(pend[np][1], 40, "%s", gone ? "" : h);
+            snprintf(pdoc[np], 33, "%s", b->doc);
+            np++;
+        }
+        free(text);
+        free(nt);
+    }
+    sq.finalize(st);
+    /* los que ya no están en el lector (el libro borrado, por ejemplo) */
+    for (int i = 0; i < prev; i++) {
+        if (m[i].seen) continue;
+        KsBatch *bt = ks_batch(&bs, &nb, m[i].doc);
+        if (bt->n++) jb_cat(&bt->j, ",");
+        jb_cat(&bt->j, "{\"id\":"); jb_str(&bt->j, m[i].id); jb_cat(&bt->j, ",\"deleted\":1}");
+        pend = realloc(pend, (np + 1) * sizeof *pend);
+        pdoc = realloc(pdoc, (np + 1) * sizeof *pdoc);
+        pbat = realloc(pbat, (np + 1) * sizeof *pbat);
+        pbat[np] = (int)(bt - bs);
+        snprintf(pend[np][0], 40, "%s", m[i].id);
+        pend[np][1][0] = 0;
+        snprintf(pdoc[np], 33, "%s", m[i].doc);
+        np++;
+    }
+    int sent = 0;
+    char *ok = calloc(np ? np : 1, 1);
+    for (int i = 0; i < nb; i++) {
+        jb_cat(&bs[i].j, "]}");
+        char path[120];
+        snprintf(path, sizeof path, "/api/v1/clippings/%s", bs[i].doc);
+        int r = ks_http(c, "PUT", path, bs[i].j.s);
+        free(ks_slurp(NULL));
+        free(bs[i].j.s);
+        if (r != 200) { if (*code == 200) *code = r; continue; }
+        for (int p = 0; p < np; p++) if (pbat[p] == i) { ok[p] = 1; if (pend[p][1][0]) sent++; }
+    }
+    if (np) {
+        /* el estado: lo de antes que sigue igual, más lo que ha subido bien */
+        char tmp[300];
+        snprintf(tmp, sizeof tmp, "%s.nuevo", KS_MARKS);
+        FILE *o = fopen(tmp, "w");
+        if (o) {
+            for (int i = 0; i < prev; i++) {
+                int touched = -1;
+                for (int p = 0; p < np && touched < 0; p++) if (!strcmp(pend[p][0], m[i].id)) touched = p;
+                if (touched < 0 || !ok[touched]) fprintf(o, "%s\t%s\t%s\n", m[i].id, m[i].doc, m[i].h);
+            }
+            for (int p = 0; p < np; p++) if (ok[p] && pend[p][1][0]) fprintf(o, "%s\t%s\t%s\n", pend[p][0], pdoc[p], pend[p][1]);
+            fclose(o);
+            rename(tmp, KS_MARKS);
+        }
+    }
+    free(ok); free(pend); free(pdoc); free(pbat); free(bs); free(m);
+    return sent;
 }
 
 /* ---------- bajar ---------- */
@@ -639,16 +825,18 @@ int lectores_sync(char *out, size_t n)
         }
     }
     ks_save_state();
-    if (code == 200 && !ks_stock) ks_fetch_days(&c);
+    int marks = 0;
+    if (code == 200 && !ks_stock) { marks = ks_marks(books, &c, &code); ks_fetch_days(&c); }
     sq.close(books);
     if (explorer) sq.close(explorer);
     int ok = code == 200;
-    if (ok && !up && !down) snprintf(out, n, "%s", T("Tus lectores van por la misma página"));
+    if (ok && !up && !down && !marks) snprintf(out, n, "%s", T("Tus lectores van por la misma página"));
     else if (ok) {
-        char a[80] = "", b[80] = "";
+        char a[80] = "", b[80] = "", h[80] = "";
         if (up) snprintf(a, sizeof a, up == 1 ? T("1 libro enviado") : T("%d libros enviados"), up);
         if (down) snprintf(b, sizeof b, down == 1 ? T("1 libro al día con tu otro lector") : T("%d libros al día con tus otros lectores"), down);
-        snprintf(out, n, "%s%s%s", a, up && down ? " · " : "", b);
+        if (marks) snprintf(h, sizeof h, marks == 1 ? T("1 subrayado enviado") : T("%d subrayados enviados"), marks);
+        snprintf(out, n, "%s%s%s%s%s", a, up && down ? " · " : "", b, (up || down) && marks ? " · " : "", h);
     }
     else if (code == 401) snprintf(out, n, "%s", T("El servidor no acepta tu usuario o contraseña. Vuelve a ponerlos en pockit.yous.dev."));
     else if (code < 0) snprintf(out, n, "%s", T("No hay conexión con el servidor de tus lectores."));

@@ -692,7 +692,7 @@ static int ajustes_h(int type, int par1, int par2)
         int x = par1, y = par2;
         if (pockit_back_hit(x, y)) { pockit_home(); return 1; }
         if (y >= data_y - 10 && y < data_y + data_h && nube_linked()) {
-            Dialog3(ICON_QUESTION, "Dropbox", T("Pockit sincroniza tus notas, chats y libros con la carpeta Pockit de tu Dropbox al abrirse y al cerrarse, si hay wifi."),
+            Dialog3(ICON_QUESTION, "Dropbox", T("Pockit sincroniza tus notas, chats y libros con la carpeta Pockit de tu Dropbox al abrirse y al cerrarse, si hay wifi. Si pierdes este lector, desconecta Pockit en Dropbox → Ajustes → Apps conectadas."),
                     T("Sincronizar ahora"), T("Dejar de sincronizar"), T("Cancelar"), on_data);
             return 1;
         }
@@ -700,7 +700,7 @@ static int ajustes_h(int type, int par1, int par2)
         if (y >= mando_y - 10 && y < mando_y + 86) { in_mando = 1; mando_open(mando_closed); return 1; }
         if (y >= lect_y - 10 && y < lect_y + 86) {
             if (lectores_configured())
-                Dialog3(ICON_QUESTION, T("Tus otros lectores"), T("Pockit comparte la página por la que vas con tus otros lectores (CrossPoint, KOReader) al abrirse y al cerrarse, si hay wifi. Basta con que el libro se llame igual en los dos."),
+                Dialog3(ICON_QUESTION, T("Tus otros lectores"), T("Pockit comparte la página por la que vas con tus otros lectores (CrossPoint, KOReader) al abrirse y al cerrarse, si hay wifi, y con CrossPoint Sync también tus subrayados. Basta con que el libro se llame igual en los dos. Si pierdes este lector, cambia la contraseña de tu cuenta."),
                         T("Sincronizar ahora"), T("Desconectar"), T("Cancelar"), on_lectores);
             else Message(ICON_INFORMATION, T("Tus otros lectores"), T("Para seguir leyendo en otro lector por la misma página, conecta este por cable y, en pockit.yous.dev → Tu lector → Apps, pulsa «Otros lectores»."), 6000);
             return 1;
