@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "pockit.h"
@@ -129,6 +130,36 @@ static void home_clock_tick(void)
     SetWeakTimer("pk_reloj", home_clock_tick, (60 - tm.tm_sec) * 1000 + 300);
 }
 
+/* Sincronizar, arriba a la derecha del Inicio: lo que más se usa, a un toque. Dice cómo fue la
+ * última vez; tocarlo sincroniza ya Dropbox y tus otros lectores (y enciende la wifi si hace falta). */
+#define SYNC_Y 108
+#define SYNC_H 48
+static int sync_bx, sync_bw;   /* dónde quedó el botón, para el toque */
+static int sync_x0(void) { return sync_bw ? sync_bx : W / 2; }
+static void draw_sync_button(void)
+{
+    const char *label = sync_note[0] ? sync_note : T("Sincronizar");
+    SetFont(f_small, BLACK);
+    int max = W / 2 + 60, w = StringWidth(label) + 64 + 28;   /* el texto, el icono y aire */
+    if (w < 230) w = 230;
+    if (w > max) w = max;
+    FillArea(W / 2 - 60, SYNC_Y - 2, W / 2 + 60 - M + 2, SYNC_H + 4, WHITE);   /* lo de antes, más ancho o más estrecho */
+    sync_bx = W - M - w;
+    sync_bw = w;
+    DrawRect(sync_bx, SYNC_Y, w, SYNC_H, BLACK);
+    DrawRect(sync_bx + 1, SYNC_Y + 1, w - 2, SYNC_H - 2, BLACK);
+    /* el icono: dos flechas en círculo, hecho a mano (las fuentes del lector no lo tienen) */
+    int cx = sync_bx + 34, cy = SYNC_Y + SYNC_H / 2, r = 11;
+    for (int a = 0; a < 360; a += 4) {
+        if ((a > 70 && a < 110) || (a > 250 && a < 290)) continue;   /* los huecos de las puntas */
+        double t = a * 3.14159265 / 180;
+        int px = cx + (int)(r * cos(t)), py = cy + (int)(r * sin(t));
+        FillArea(px - 1, py - 1, 3, 3, BLACK);
+    }
+    FillArea(cx + 4, cy - r - 5, 3, 9, BLACK); FillArea(cx - 2, cy - r - 1, 9, 3, BLACK);   /* punta de arriba */
+    FillArea(cx - 6, cy + r - 3, 3, 9, BLACK); FillArea(cx - 6, cy + r - 2, 9, 3, BLACK);   /* punta de abajo */
+    DrawTextRect(sync_bx + 58, SYNC_Y, w - 58 - 16, SYNC_H, label, ALIGN_LEFT | VALIGN_MIDDLE | DOTS);
+}
 static void draw_home(void)
 {
     fonts();
@@ -142,8 +173,8 @@ static void draw_home(void)
     DrawString(M, 44, "Pockit");
     SetFont(f_small, SOFT);
     DrawTextRect(W / 2, 64, W / 2 - M, 40, date, ALIGN_RIGHT);
-    if (sync_note[0]) DrawTextRect(W / 2, 104, W / 2 - M, 36, sync_note, ALIGN_RIGHT | DOTS);
-    int y = 150;
+    draw_sync_button();
+    int y = 190;
 
     /* lo que estás leyendo */
     PockitReading r;
@@ -252,10 +283,31 @@ static void sync_status(const char *msg)
 {
     snprintf(sync_note, sizeof sync_note, "%s", msg);
     if (cur != MOD_HOME) return;
-    FillArea(W / 2, 100, W / 2 - M, 44, WHITE);
-    SetFont(f_small, SOFT);
-    DrawTextRect(W / 2, 104, W / 2 - M, 36, sync_note, ALIGN_RIGHT | DOTS);
-    PartialUpdate(W / 2, 100, W / 2 - M, 44);
+    draw_sync_button();
+    PartialUpdate(W / 2 - 60, SYNC_Y - 2, W / 2 + 60 - M + 2, SYNC_H + 4);
+}
+
+/* El botón: todo ya, con lo que haya enlazado. Si no hay nada, a los Ajustes, que dicen cómo. */
+static void home_sync_now(void)
+{
+    if (!nube_linked() && !lectores_configured()) { pockit_open(MOD_AJUSTES); return; }
+    sync_status(T("Sincronizando…"));
+    if (!(QueryNetwork() & NET_CONNECTED)) NetConnect2(NULL, true);
+    if (!(QueryNetwork() & NET_CONNECTED)) { sync_status(T("Sin wifi: inténtalo otra vez")); return; }
+    char out[400] = "", lect[400] = "";
+    int ok = 1;
+    if (nube_linked()) {
+        pockit_shelf_report();
+        ok = nube_sync(0, sync_status, out, sizeof out);
+        after_sync(sync_status);
+        sync_tried = time(NULL);
+    }
+    if (lectores_configured()) {
+        sync_status(T("Tus otros lectores…"));
+        if (!lectores_sync(lect, sizeof lect)) ok = 0;
+    }
+    if (cur == MOD_HOME) draw_home();   /* puede haber cambiado lo que lees y tu semana */
+    sync_status(lect[0] ? lect : ok ? T("Dropbox al día") : T("Dropbox: no se pudo sincronizar"));
 }
 static void home_sync_tick(void)
 {
@@ -276,8 +328,9 @@ static void home_lectores_tick(void)
     static long tried;
     if (cur != MOD_HOME || !(QueryNetwork() & NET_CONNECTED) || time(NULL) - tried < 120 || !lectores_configured()) return;
     tried = time(NULL);
-    char out[400];
+    char out[400] = "";
     lectores_sync(out, sizeof out);
+    if (out[0] && cur == MOD_HOME) sync_status(out);   /* en el botón: cómo fue */
 }
 
 static void bolsillo_update(int force);
@@ -307,6 +360,7 @@ static int home_handler(int type, int par1, int par2)
         break;
     case EVT_POINTERUP: {
         int x = par1, y = par2;
+        if (y >= SYNC_Y - 8 && y < SYNC_Y + SYNC_H + 4 && x >= sync_x0()) { home_sync_now(); return 1; }
         if (y >= tiles_y0) {
             int i = ((y - tiles_y0) / TILE_H) * tiles_cols + (x - M) / ((W - 2 * M) / tiles_cols);
             if (i >= 0 && i < NTILES && x >= M) pockit_open(TILES[i].mod);

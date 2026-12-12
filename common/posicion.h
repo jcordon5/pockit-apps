@@ -392,4 +392,67 @@ static int po_cfi_range(const char *epub, const char *begin, const char *end, in
     return r;
 }
 
+
+/* ---------- carácter de CrossPoint → CFI (lo de arriba, al revés) ----------
+ * Para traer al PocketBook los subrayados de otro lector: el trozo de texto que contiene ese
+ * carácter, el camino de elementos desde <body> y la posición en UTF-16 dentro del trozo. */
+static long po_u16_at(const PoNode *n, long cp)
+{
+    long c = 0, u = 0;
+    const char *s = n->src, *end = n->src + n->srclen;
+    while (s < end && c < cp) {
+        if (*s == '\r' && s + 1 < end && s[1] == '\n') { s++; continue; }
+        unsigned ch;
+        s += po_char(s, end, &ch);
+        u += ch > 0xFFFF ? 2 : 1;
+        c++;
+    }
+    return u;
+}
+
+/* off → «/4/384/1:285» (sin «/6/N!»). `at_end`: si cae justo entre dos trozos, el de antes
+ * (para el final de un subrayado). 0 si fue bien. */
+static int po_offset_path(const PoTree *t, long off, int at_end, char *out, size_t n)
+{
+    long cum = 0;
+    int tn = -1;
+    long in = 0;
+    for (int i = 0; i < t->count; i++) {
+        if (!t->n[i].text || !po_counts(t, i)) continue;
+        long len = po_cps(&t->n[i], -1);
+        if (off < cum + len || (at_end && off == cum + len && len)) { tn = i; in = off - cum; break; }
+        cum += len;
+    }
+    if (tn < 0) return -1;
+    int chain[64], d = 0;
+    for (int a = t->n[tn].parent; a > 0 && d < 64; a = t->n[a].parent) chain[d++] = a;   /* hasta <html>, sin él */
+    size_t l = 0;
+    out[0] = 0;
+    for (int i = d - 1; i >= 0 && l < n; i--) l += snprintf(out + l, n - l, "/%d", 2 * t->n[chain[i]].elem_pos);
+    if (l < n) snprintf(out + l, n - l, "/%d:%ld", 2 * t->n[tn].elems_before + 1, po_u16_at(&t->n[tn], in));
+    return 0;
+}
+
+/* capítulo (desde 0) y [inicio, fin) de CrossPoint → begin y end como los guarda PocketBook
+ * («#epubcfi(/6/N!…)»). 0 si fue bien. */
+static int po_range_cfi(const char *epub, int spine, long start, long stop, char *begin, char *end, size_t n)
+{
+    if (spine < 0 || stop <= start) return -1;
+    char *x = po_chapter(epub, spine + 1);
+    if (!x) return -1;
+    PoTree t;
+    int r = -1;
+    if (!po_parse(x, &t)) {
+        char a[400], b[400];
+        if (!po_offset_path(&t, start, 0, a, sizeof a) && !po_offset_path(&t, stop, 1, b, sizeof b)) {
+            snprintf(begin, n, "#epubcfi(/6/%d!%s)", 2 * (spine + 1), a);
+            snprintf(end, n, "#epubcfi(/6/%d!%s)", 2 * (spine + 1), b);
+            r = 0;
+        }
+        free(t.n);
+    }
+    free(x);
+    return r;
+}
+
 #endif

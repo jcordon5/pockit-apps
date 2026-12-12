@@ -16,6 +16,14 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
+      # La app comprueba al actualizarse que lo descargado lleve dentro la versión del catálogo:
+      # si no coinciden, nadie podría actualizar desde el lector
+      - name: La versión del catálogo es la del programa
+        run: |
+          cat=$(python3 -c "import json;print([a['version'] for a in json.load(open('apps.json'))['apps'] if a['id']=='pockit'][0])")
+          src=$(sed -n 's/^#define POCKIT_VERSION "\(.*\)"/\1/p' apps/pockit/pockit.h)
+          echo "catálogo $cat · programa $src"
+          test "$cat" = "$src"
       - name: Compilar para B288 y RK3566
         run: make
       # Rama «dist»: lo que descarga la web (por jsDelivr, que deja leerlo desde el navegador)
