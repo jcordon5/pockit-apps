@@ -21,6 +21,10 @@
  * hay uno conectado, no deja que el lector se duerma entre página y página (si duerme, las
  * pulsaciones se quedan en cola y luego pasa varias páginas de golpe). Lo que pasa queda en
  * system/config/pockit/mando.log. Se acaba solo si ya no hay botones.
+ *
+ * El mismo proceso comparte tu página con tus otros lectores (lectores.c) sin abrir Pockit:
+ * cuando el lector guarda una posición nueva (cambia books.db) y, cada 5 minutos, por si has
+ * leído en otro lector. Solo con la wifi ya encendida: nunca la enciende.
  */
 #include "inkview.h"
 #include <stdio.h>
@@ -386,20 +390,59 @@ static int ban_sleep(int secs)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 }
 
+/* ¿Hay red? Sin InkView: una ruta por defecto en /proc/net/route. */
+static int net_up(void)
+{
+    FILE *f = fopen("/proc/net/route", "r");
+    char line[256];
+    int up = 0;
+    while (f && !up && fgets(line, sizeof line, f)) {
+        char ifc[32];
+        unsigned long dst;
+        if (sscanf(line, "%31s %lx", ifc, &dst) == 2 && dst == 0 && strcmp(ifc, "lo")) up = 1;
+    }
+    if (f) fclose(f);
+    return up;
+}
+
+static long books_mtime(void)
+{
+    struct stat st;
+    long t = 0;
+    if (!stat(FLASHDIR "/system/config/books.db", &st)) t = st.st_mtime;
+    if (!stat(FLASHDIR "/system/config/books.db-wal", &st) && st.st_mtime > t) t = st.st_mtime;
+    return t;
+}
+
+/* Fecha del programa: con la misma versión, una compilación nueva también sustituye al proceso de fondo. */
+static long exe_mtime(void)
+{
+    struct stat st;
+    return stat("/proc/self/exe", &st) ? 0 : (long)st.st_mtime;
+}
+
+static int daemon_needed(void) { return mando_count() || lectores_configured(); }
+
 int mando_daemon(void)
 {
     signal(SIGHUP, SIG_IGN);
     FILE *f = fopen(PIDFILE, "w");
-    if (f) { fprintf(f, "%d %s\n", (int)getpid(), POCKIT_VERSION); fclose(f); }
+    if (f) { fprintf(f, "%d %s %ld\n", (int)getpid(), POCKIT_VERSION, exe_mtime()); fclose(f); }
     mlog("Pockit %s: empieza (pid %d)", POCKIT_VERSION, (int)getpid());
     /* tries: tras despertar, si el mando estaba conectado y se ha ido, intentarlo cada 2 s durante
      * dos minutos. Si estaba apagado, nada: así no se pone a buscarlo después de cada página. */
     int tries = 0, on = -1, last_ban = -1, tick = 0;
+    long seen_books = books_mtime(), last_sync = 0;
+    /* sin InkView en marcha, el idioma para T() se lee de global.cfg (pockit_en mira PK_LANG primero) */
+    FILE *g = fopen(FLASHDIR "/system/config/global.cfg", "r");
+    char gl[200];
+    while (g && fgets(gl, sizeof gl, g)) if (!strncmp(gl, "language=", 9)) { gl[strcspn(gl, "\r\n")] = 0; setenv("PK_LANG", gl + 9, 1); }
+    if (g) fclose(g);
     double slept0 = clk(CLOCK_BOOTTIME) - clk(CLOCK_MONOTONIC);
     for (;;) {
         int now_on;
         if (tries > 0) { tries--; if (!hid_scan(1, &now_on)) tries = 0; }
-        else if (tick % 10 == 0) hid_scan(0, &now_on);   /* cada 20 s: ¿se ha encendido o apagado? */
+        else if (tick % 10 == 0 && mando_count()) hid_scan(0, &now_on);   /* cada 20 s: ¿se ha encendido o apagado? */
         else now_on = on;
         if (now_on != on) { mlog(now_on ? "mando conectado (%d)" : "mando desconectado", now_on); on = now_on; }
         int no_ban = !access(FLASHDIR "/system/config/pockit/mando-sin-ban", F_OK);   /* solo para pruebas */
@@ -408,7 +451,20 @@ int mando_daemon(void)
             int r = ban_sleep(30);
             if (r != last_ban) { mlog("BanSleep(30) → %d", r); last_ban = r; }
         }
-        if (tick % 300 == 299 && !mando_count()) break;   /* cada 10 min: ¿sigue habiendo botones? */
+        /* tus otros lectores: al guardar el lector una página nueva, y cada 5 minutos */
+        if (tick % 5 == 0 && lectores_configured()) {
+            long m = books_mtime();
+            int changed = m != seen_books, due = time(NULL) - last_sync >= 300;
+            if ((changed || due) && net_up()) {
+                if (changed) sleep(3);   /* que el lector acabe de escribir */
+                char out[400];
+                int ok = lectores_sync(out, sizeof out);
+                mlog("otros lectores: %s%s", ok ? "" : "fallo: ", out);
+                seen_books = books_mtime();   /* lo que se acaba de escribir aquí no cuenta como nuevo */
+                last_sync = time(NULL);
+            } else if (changed && !net_up()) { /* sin wifi: se subirá cuando la haya (sigue cambiado) */ }
+        }
+        if (tick % 300 == 299 && !daemon_needed()) break;   /* cada 10 min: ¿sigue haciendo falta? */
         sleep(2);
         tick++;
         double slept = clk(CLOCK_BOOTTIME) - clk(CLOCK_MONOTONIC);
@@ -418,7 +474,7 @@ int mando_daemon(void)
         }
         slept0 = slept;
     }
-    mlog("sin botones: se acaba");
+    mlog("sin botones ni otros lectores: se acaba");
     remove(PIDFILE);
     return 0;
 }
@@ -427,11 +483,12 @@ int mando_daemon(void)
 void mando_watch(void)
 {
 #ifndef EMULATOR
-    if (!mando_count()) return;
+    if (!daemon_needed()) return;
     FILE *f = fopen(PIDFILE, "r");
     int pid = 0;
     char ver[32] = "";
-    if (f) { if (fscanf(f, "%d %31s", &pid, ver) < 1) pid = 0; fclose(f); }
+    long mt = 0;
+    if (f) { if (fscanf(f, "%d %31s %ld", &pid, ver, &mt) < 1) pid = 0; fclose(f); }
     if (pid > 0 && !kill(pid, 0)) {
         char p[64], cmd[300] = "";
         snprintf(p, sizeof p, "/proc/%d/cmdline", pid);
@@ -440,7 +497,7 @@ void mando_watch(void)
         if (c) fclose(c);
         for (size_t i = 0; i < n; i++) if (!cmd[i]) cmd[i] = ' ';
         if (strstr(cmd, "--mando")) {
-            if (!strcmp(ver, POCKIT_VERSION)) return;   /* ya está */
+            if (!strcmp(ver, POCKIT_VERSION) && mt == exe_mtime()) return;   /* ya está, y es este mismo programa */
             kill(pid, SIGTERM);   /* es de una versión anterior: se cambia por este */
             usleep(200000);
         }

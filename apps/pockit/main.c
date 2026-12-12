@@ -270,6 +270,16 @@ static void home_sync_tick(void)
     sync_status(ok ? T("Dropbox al día") : T("Dropbox: no se pudo sincronizar"));
 }
 
+/* La página por la que vas, con tus otros lectores: al volver al Inicio y cada 2 minutos, si hay wifi. */
+static void home_lectores_tick(void)
+{
+    static long tried;
+    if (cur != MOD_HOME || !(QueryNetwork() & NET_CONNECTED) || time(NULL) - tried < 120 || !lectores_configured()) return;
+    tried = time(NULL);
+    char out[400];
+    lectores_sync(out, sizeof out);
+}
+
 static void bolsillo_update(int force);
 static void home_update_tick(void)
 {
@@ -292,6 +302,7 @@ static int home_handler(int type, int par1, int par2)
         draw_home();
         SetWeakTimer("pk_update_check", home_update_tick, 4000);   /* después de pintar: el Inicio no espera a la red */
         SetWeakTimer("pk_nube", home_sync_tick, 1200);
+        SetWeakTimer("pk_lectores", home_lectores_tick, 2500);
         if (clock_side) home_clock_tick();
         break;
     case EVT_POINTERUP: {
@@ -479,7 +490,7 @@ static void do_update(int button)
 
 /* ---------- Ajustes ---------- */
 static int aj_shown;
-static int ai_y, ver_y, data_y, ai_h = 140, ver_h = 140, data_h = 200, clk_y[2], mando_y, in_mando;
+static int ai_y, ver_y, data_y, ai_h = 140, ver_h = 140, data_h = 200, clk_y[2], mando_y, lect_y, in_mando;
 static const char *const CLK_WHERE[2] = { "inicio", "bolsillo" };
 static void draw_ajustes(void);
 
@@ -516,6 +527,24 @@ static void on_data(int button)
     if (button == 2) {
         nube_unlink();
         Message(ICON_INFORMATION, "Dropbox", T("Pockit ya no se sincroniza. Tus datos siguen en este lector y lo que hay en Dropbox se queda allí."), 4000);
+    }
+    draw_ajustes();
+}
+
+static void on_lectores(int button)
+{
+    if (button == 1) {
+        sync_progress(T("Buscando por dónde vas en tus otros lectores…"));
+        char out[400];
+        if (!(QueryNetwork() & NET_CONNECTED)) NetConnect2(NULL, true);
+        lectores_sync(out, sizeof out);
+        draw_ajustes();
+        Message(ICON_INFORMATION, T("Tus otros lectores"), out, 3500);
+        return;
+    }
+    if (button == 2) {
+        lectores_unlink();
+        Message(ICON_INFORMATION, T("Tus otros lectores"), T("Pockit ya no comparte tu página. Tus otros lectores siguen como estaban."), 4000);
     }
     draw_ajustes();
 }
@@ -589,15 +618,15 @@ static void draw_ajustes(void)
         SetFont(f_small, SOFT);
         DrawString(M, y + 46, T(CLK_SUB[i]));
         switch_at(W - M - 140, y + 4, rj_enabled(CLK_WHERE[i]));
-        y += 100;
+        y += 92;
     }
     y += 10;
     DrawLine(M, y, W - M, y, LINE);
     y += 30;
 
-    /* mandos Bluetooth que el lector no deja añadir */
+    /* lo que se conecta a este lector: mandos que él no deja añadir y tus otros lectores */
     SetFont(f_smallb, SOFT);
-    DrawString(M, y, T("MANDO BLUETOOTH"));
+    DrawString(M, y, T("TUS OTROS APARATOS"));
     y += 50;
     mando_y = y;
     int nb = mando_count();
@@ -607,7 +636,14 @@ static void draw_ajustes(void)
     if (nb) snprintf(line, sizeof line, T("%d botones · se reconecta solo al despertar"), nb);
     else snprintf(line, sizeof line, "%s", T("Pasapáginas y mandos que el lector no reconoce"));
     DrawString(M, y + 46, line);
-    y += 100;
+    y += 96;
+    lect_y = y;
+    SetFont(f_body, BLACK);
+    DrawString(M, y, T("Tus otros lectores  ›"));
+    SetFont(f_small, SOFT);
+    if (lectores_configured() && lectores_last(line, sizeof line)) DrawTextRect(M, y + 46, W - 2 * M, 40, line, ALIGN_LEFT | DOTS);
+    else DrawString(M, y + 46, lectores_configured() ? T("CrossPoint o KOReader: la misma página") : T("Sigue en tu CrossPoint o KOReader por donde vas"));
+    y += 96;
     DrawLine(M, y, W - M, y, LINE);
     y += 30;
 
@@ -661,7 +697,14 @@ static int ajustes_h(int type, int par1, int par2)
             return 1;
         }
         if (y >= ai_y - 10 && y < ai_y + ai_h && ai_bearer()[0]) { pockit_open(MOD_IA); return 1; }
-        if (y >= mando_y - 10 && y < mando_y + 90) { in_mando = 1; mando_open(mando_closed); return 1; }
+        if (y >= mando_y - 10 && y < mando_y + 86) { in_mando = 1; mando_open(mando_closed); return 1; }
+        if (y >= lect_y - 10 && y < lect_y + 86) {
+            if (lectores_configured())
+                Dialog3(ICON_QUESTION, T("Tus otros lectores"), T("Pockit comparte la página por la que vas con tus otros lectores (CrossPoint, KOReader) al abrirse y al cerrarse, si hay wifi. Basta con que el libro se llame igual en los dos."),
+                        T("Sincronizar ahora"), T("Desconectar"), T("Cancelar"), on_lectores);
+            else Message(ICON_INFORMATION, T("Tus otros lectores"), T("Para seguir leyendo en otro lector por la misma página, conecta este por cable y, en pockit.yous.dev → Tu lector → Apps, pulsa «Otros lectores»."), 6000);
+            return 1;
+        }
         for (int i = 0; i < 2; i++)
             if (y >= clk_y[i] - 10 && y < clk_y[i] + 90) {
                 rj_default = !pockit_en();
@@ -701,6 +744,7 @@ static int main_handler(int type, int par1, int par2)
         for (int m = 0; m < MOD_COUNT; m++) if (inited[m]) HANDLERS[m](EVT_EXIT, par1, par2);
         char out[400];
         if (nube_linked() && (QueryNetwork() & NET_CONNECTED) && nube_pending()) nube_sync(0, NULL, out, sizeof out);   /* lo que quede por subir */
+        if (lectores_configured() && (QueryNetwork() & NET_CONNECTED)) lectores_sync(out, sizeof out);
         pockit_books_scan();   /* si la biblioteca del lector aún no tiene algún libro de Pockit */
         return 0;
     }
@@ -710,6 +754,7 @@ static int main_handler(int type, int par1, int par2)
 int main(int argc, char *argv[])
 {
     if (argc > 1 && !strcmp(argv[1], "--mando")) return mando_daemon();   /* el que reconecta el mando, sin pantalla */
+    lectores_ui = 1;
     /* Para el emulador: «pockit <módulo> [argumentos del módulo]» abre directamente un módulo. */
     if (argc > 1) {
         static const char *names[] = { "inicio", "lectura", "cuaderno", "ia", "fondos", "ajustes" };

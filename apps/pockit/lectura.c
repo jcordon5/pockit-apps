@@ -848,7 +848,7 @@ static void stat_box(int x, int w, int y, int value, const char *label)
 static int active_day(long d0)
 {
     for (int i = 0; i < nevents; i++) if (events[i].ts >= d0 && events[i].ts < d0 + 86400) return 1;
-    return 0;
+    return lectores_day(d0);   /* o en otro de tus lectores, según el servidor de sincronización */
 }
 
 static void reading_item(const Book *b, int y)

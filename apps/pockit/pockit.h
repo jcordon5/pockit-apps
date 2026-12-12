@@ -11,7 +11,7 @@
 #ifndef POCKIT_H
 #define POCKIT_H
 
-#define POCKIT_VERSION "2.12.4"
+#define POCKIT_VERSION "2.13.0"
 
 enum { MOD_HOME, MOD_LECTURA, MOD_CUADERNO, MOD_IA, MOD_FONDOS, MOD_AJUSTES, MOD_COUNT };
 
@@ -75,6 +75,13 @@ int pockit_books_index(void (*progress)(const char *msg));   /* tras sincronizar
 void pockit_books_scan(void);               /* al cerrar: que el lector busque los que falten */
 void pockit_marks_merge(void);              /* rehace subrayados.md con los de todos tus lectores */
 void pockit_shelf_report(void);
+/* Tus otros lectores (lectores.c): la página por la que vas, con el protocolo abierto kosync */
+int lectores_configured(void);                             /* 1 si pockit.yous.dev dejó la cuenta */
+int lectores_sync(char *out, size_t n);                    /* sube lo leído aquí y trae lo leído allí; 1 si fue bien */
+long lectores_last(char *msg, size_t n);                   /* cuándo fue la última (0 si nunca) y cómo fue */
+void lectores_unlink(void);
+int lectores_day(long day_start);                          /* 1 si ese día leíste en alguno de tus lectores (según el servidor) */
+extern int lectores_ui;                                    /* 1 en la app: puede cerrar el libro abierto antes de cambiar su página */
 /* Mandos Bluetooth (mando.c) */
 int mando_count(void);                      /* botones Bluetooth que tiene el lector */
 void mando_open(void (*close_cb)(void));    /* la pantalla «Tu mando» (dentro de Ajustes) */
