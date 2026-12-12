@@ -645,7 +645,7 @@ static void load_data(void)
             m->book = strdup(col(st, 0));
             m->ts = json_long(anchor, "created");
             /* «Guardar en notas» desde el diccionario: la nota es {"context":…,"text": definición} */
-            m->word = strstr(anchor, "\"translation\"") || strstr(note, "\"context\"");
+            m->word = ep_dict_word(text, anchor, note);
             if (m->word) {
                 m->note = json_text(note, "text");
                 if (m->note && strchr(m->note, '<')) strip_html(m->note);

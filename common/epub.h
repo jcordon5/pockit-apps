@@ -27,6 +27,20 @@ char *stbi_zlib_decode_noheader_malloc(const char *buffer, int len, int *outlen)
 #define POCKIT_DIR FLASHDIR "/system/config/pockit"
 #endif
 
+/* ¿Es una palabra guardada desde el diccionario del PocketBook? Las de ahora llevan "translation"
+ * en el ancla o "context" en la nota; las de antes son una sola palabra con la definición como
+ * nota, que empieza por la pronunciación entre corchetes: <div><span …>[esiˈt̪aɾ]</span></div>… */
+static int ep_dict_word(const char *quote_text, const char *anchor, const char *note)
+{
+    if (strstr(anchor, "\"translation\"") || strstr(note, "\"context\"")) return 1;
+    if (!quote_text || !quote_text[0] || strpbrk(quote_text, " \t\n")) return 0;
+    const char *t = strstr(note, "\"text\"");
+    const char *p = t ? t + 6 : note;
+    while (*p && (*p == ' ' || *p == ':' || *p == '"' || *p == '\t' || *p == '\n')) p++;
+    while (*p == '<') { const char *e = strchr(p, '>'); if (!e) return 0; p = e + 1; while (*p == ' ' || *p == '\n') p++; }
+    return *p == '[';
+}
+
 /* ---------- zip ---------- */
 typedef struct { char *name; int method; long comp, size, local; } EpEntry;
 typedef struct { FILE *f; EpEntry *e; int n; } EpZip;

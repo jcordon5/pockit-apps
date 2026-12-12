@@ -346,10 +346,21 @@ static int ks_push(const KsCfg *c, KsBook *b)
 }
 
 /* ---------- subrayados ---------- */
-typedef struct { char id[40], doc[33], h[33]; int seen; } KsMark;
+typedef struct { char id[40], doc[33], h[36]; int seen; } KsMark;   /* h: MD5 y «+» si tenía nota */
 typedef struct { char doc[33]; JBuf j; int n; } KsBatch;
 
 /* El texto de {"text": …} (o el valor tal cual si no es JSON), sin las etiquetas HTML de las notas. */
+/* Un campo de texto de un JSON (malloc; "" si no está) */
+static char *ks_field(const char *v, const char *key)
+{
+    int len = (int)strlen(v), cap = 16 + len / 4;
+    JTok *t = malloc(cap * sizeof *t);
+    int k = json_parse(v, len, t, cap), x = k > 0 ? json_key(v, t, k, 0, key) : -1;
+    char *r = x >= 0 ? json_strdup(v, &t[x]) : strdup("");
+    free(t);
+    return r;
+}
+
 static char *ks_plain(const char *v, int is_json)
 {
     char *raw;
@@ -405,7 +416,7 @@ static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
     while (f && fgets(line, sizeof line, f)) {
         if (nm == cap) { cap = cap ? cap * 2 : 64; m = realloc(m, cap * sizeof *m); }
         memset(&m[nm], 0, sizeof *m);
-        if (sscanf(line, "%39s\t%32s\t%32s", m[nm].id, m[nm].doc, m[nm].h) == 3) nm++;
+        if (sscanf(line, "%39s\t%32s\t%35s", m[nm].id, m[nm].doc, m[nm].h) == 3) nm++;
     }
     if (f) fclose(f);
     int prev = nm;
@@ -430,23 +441,24 @@ static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
         int gone = sq.integer(st, 1) == 2;   /* el lector deja los borrados con State 2 */
         const char *type = sq_col(st, 2), *quote = sq_col(st, 3), *note = sq_col(st, 4), *anchor = sq_col(st, 5), *color = sq_col(st, 6);
         if (strcmp(type, "highlight") && strcmp(type, "note")) continue;
-        if (strstr(anchor, "\"translation\"") || strstr(note, "\"context\"")) continue;   /* palabras del diccionario */
         KsBook *b = NULL;
         for (int i = 0; i < nbk && !b; i++) if (bk[i].oid == parent) b = &bk[i];
         if (!b) continue;
         char *text = ks_plain(quote, 1);
+        if (ep_dict_word(text, anchor, note)) { free(text); continue; }   /* palabras del diccionario: se quedan en Pockit */
         if (!text[0] || strlen(text) > 4000) { free(text); continue; }
         long created = 0;
         const char *cr = strstr(anchor, "\"created\"");
         if (cr && (cr = strchr(cr, ':'))) created = atol(cr + 1);
         char *nt = note[0] ? ks_plain(note, note[0] == '{') : strdup("");
         if (strlen(nt) > 4000) nt[4000] = 0;
-        char key[4200], id[40], hex[33], h[33];
+        char key[4200], id[40], hex[33], h[36];
         snprintf(key, sizeof key, "%ld\t%s", created, text);
         md5_str(key, hex);
         snprintf(id, sizeof id, "pb-%s", hex);
-        snprintf(key, sizeof key, "%s\x1f%s\x1f%s", text, nt, color);
+        snprintf(key, sizeof key, "%s\x1f%s\x1f%s\x1f" "2", text, nt, color);   /* 2: con su posición en el texto */
         md5_str(key, h);
+        if (nt[0]) strcat(h, "+");
         KsMark *old = NULL;
         for (int i = 0; i < prev && !old; i++) if (!strcmp(m[i].id, id)) old = &m[i];
         if (old) old->seen = 1;
@@ -460,10 +472,29 @@ static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
                 int spine = 0;
                 const char *cf = strstr(quote, "epubcfi(/6/");
                 if (cf) { spine = atoi(cf + 11) / 2 - 1; if (spine < 0) spine = 0; }
-                char num[64];
-                snprintf(num, sizeof num, ",\"spine\":%d,\"created_at\":%ld,\"text\":", spine, created);
+                /* dónde está en el texto, para que CrossPoint lo pinte (si no, solo sale en la lista) */
+                char num[160], *qb = ks_field(quote, "begin"), *qe = ks_field(quote, "end");
+                long so = -1, eo = -1;
+                int sp;
+                if (qb && qe && po_cfi_range(b->path, qb, qe, &sp, &so, &eo)) so = eo = -1;
+                else if (so >= 0) {
+                    spine = sp;
+                    /* una palabra suelta: el lector incluye la coma de detrás */
+                    long cps = 0;
+                    for (const unsigned char *u = (const unsigned char *)text; *u; u++) if ((*u & 0xC0) != 0x80) cps++;
+                    if (!strpbrk(text, " \t\n") && eo - so > cps) eo = so + cps;
+                }
+                free(qb);
+                free(qe);
+                int l = snprintf(num, sizeof num, ",\"spine\":%d,\"created_at\":%ld", spine, created);
+                if (so >= 0) snprintf(num + l, sizeof num - l, ",\"start_offset\":%ld,\"end_offset\":%ld", so, eo);
+                jb_cat(&bt->j, num);
+                snprintf(num, sizeof num, ",\"text\":");
                 jb_cat(&bt->j, num); jb_str(&bt->j, text);
-                jb_cat(&bt->j, ",\"note\":"); if (nt[0]) jb_str(&bt->j, nt); else jb_cat(&bt->j, "null");
+                /* sin nota aquí: no se manda, para no pisar la que pusiste en la web; solo si la has
+                 * borrado en este lector (antes la tenía) se quita también en tu cuenta */
+                if (nt[0]) { jb_cat(&bt->j, ",\"note\":"); jb_str(&bt->j, nt); }
+                else if (old && strchr(old->h, '+')) jb_cat(&bt->j, ",\"note\":null");
                 if (color[0]) { jb_cat(&bt->j, ",\"color\":"); jb_str(&bt->j, color); }
                 jb_cat(&bt->j, "}");
             }

@@ -303,4 +303,93 @@ static int po_cfi_to_xpath(const char *epub, const char *pos, char *out, size_t 
     return 0;
 }
 
+
+/* ---------- CFI → carácter del capítulo, como lo cuenta CrossPoint ----------
+ * CrossPoint pinta un subrayado en el texto si sabe en qué carácter del capítulo empieza y
+ * acaba: cuenta los códigos Unicode de todo el texto dentro de <body>, salvo el de head, style,
+ * script, title y rp (ChapterHtmlSlimParser::characterData). Un salto de línea \r\n es uno solo,
+ * como lo deja expat. */
+static int po_invisible(const char *n)
+{
+    return !strcmp(n, "head") || !strcmp(n, "style") || !strcmp(n, "script") || !strcmp(n, "title") || !strcmp(n, "rp");
+}
+
+/* Códigos Unicode del trozo de texto, hasta `u16` unidades UTF-16 (-1 = todo) */
+static long po_cps(const PoNode *n, long u16)
+{
+    long cp = 0, u = 0;
+    const char *s = n->src, *end = n->src + n->srclen;
+    while (s < end && (u16 < 0 || u < u16)) {
+        if (*s == '\r' && s + 1 < end && s[1] == '\n') { s++; continue; }
+        unsigned c;
+        s += po_char(s, end, &c);
+        u += c > 0xFFFF ? 2 : 1;
+        cp++;
+    }
+    return cp;
+}
+
+/* ¿Cuenta este trozo de texto? Dentro de <body> y fuera de lo invisible. */
+static int po_counts(const PoTree *t, int i)
+{
+    int body = 0;
+    for (int a = t->n[i].parent; a >= 0; a = t->n[a].parent) {
+        if (po_invisible(t->n[a].name)) return 0;
+        if (!strcmp(t->n[a].name, "body")) body = 1;
+    }
+    return body;
+}
+
+/* Un punto del capítulo (lo de después de «!» en el CFI) → carácter según CrossPoint, o -1 */
+static long po_cfi_point(const PoTree *t, const char *p)
+{
+    int cur = 0, tn = -1;
+    long off = 0;
+    while (*p == '/') {
+        int s = atoi(p + 1);
+        p++;
+        while (isdigit((unsigned char)*p)) p++;
+        off = 0;
+        if (*p == ':') { off = atol(p + 1); p++; while (isdigit((unsigned char)*p)) p++; }
+        if (*p == '[') { const char *e = strchr(p, ']'); p = e ? e + 1 : p + strlen(p); }
+        if (s % 2 == 0) {
+            int ch = po_child_elem(t, cur, NULL, 0, s / 2);
+            if (ch < 0) return -1;
+            cur = ch;
+        } else {
+            for (int i = cur + 1; i < t->count; i++)
+                if (t->n[i].parent == cur && t->n[i].text && t->n[i].elems_before == (s - 1) / 2) { tn = i; break; }
+            break;
+        }
+    }
+    int upto = tn >= 0 ? tn : cur;   /* todo el texto anterior, en el orden del documento */
+    long total = 0;
+    for (int i = 0; i < upto; i++) if (t->n[i].text && po_counts(t, i)) total += po_cps(&t->n[i], -1);
+    if (tn >= 0 && po_counts(t, tn)) total += po_cps(&t->n[tn], off);
+    return total;
+}
+
+/* begin y end de un subrayado de PocketBook (…epubcfi(/6/N!…)) → capítulo (desde 0) y
+ * [inicio, fin) en caracteres de CrossPoint. 0 si fue bien. */
+static int po_cfi_range(const char *epub, const char *begin, const char *end, int *spine, long *start, long *stop)
+{
+    const char *b = strstr(begin, "epubcfi(/6/"), *e = strstr(end, "epubcfi(/6/");
+    if (!b || !e) return -1;
+    int k = atoi(b + 11) / 2;
+    if (k < 1 || atoi(e + 11) / 2 != k) return -1;   /* de un capítulo a otro: sin posición */
+    const char *pb = strchr(b, '!'), *pe = strchr(e, '!');
+    if (!pb || !pe) return -1;
+    char *x = po_chapter(epub, k);
+    if (!x) return -1;
+    PoTree t;
+    int r = -1;
+    if (!po_parse(x, &t)) {
+        long s0 = po_cfi_point(&t, pb + 1), s1 = po_cfi_point(&t, pe + 1);
+        if (s0 >= 0 && s1 > s0) { *spine = k - 1; *start = s0; *stop = s1; r = 0; }
+        free(t.n);
+    }
+    free(x);
+    return r;
+}
+
 #endif
