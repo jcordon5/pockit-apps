@@ -2,7 +2,7 @@
 
 **Mejora tu PocketBook de fábrica, sin jailbreak ni root.** Una app nativa que se instala con un clic desde [pockit.yous.dev](https://pockit.yous.dev) y lleva al lector lo que le falta, con IA que gasta céntimos por libro.
 
-*English: a native “reading hub” for PocketBook e‑readers — reading stats, a book page with where you left off and who's who (without spoilers), tagged Markdown notes synced with your Dropbox, an optional AI agent that knows your books, highlights and notes, and sleep‑screen wallpapers. No jailbreak; install it from the web with one click. The apps speak English and Spanish and follow the reader's language. How it's built: [An AI agent inside a €150 e-ink reader, without jailbreaking it](https://yous.dev/blog/ai-agent-inside-an-e-ink-reader).*
+*English: a native “reading hub” for PocketBook e‑readers that also keeps it on the same page as CrossPoint mini readers — reading stats, a book page with where you left off and who's who (without spoilers), tagged Markdown notes synced with your Dropbox, an optional AI agent that knows your books, highlights and notes, and sleep‑screen wallpapers. No jailbreak; install it from the web with one click. The apps speak English and Spanish and follow the reader's language. How it's built: [An AI agent inside a €150 e-ink reader, without jailbreaking it](https://yous.dev/blog/ai-agent-inside-an-e-ink-reader).*
 
 **Idiomas:** español e inglés. Pockit sigue el idioma del lector (Ajustes del lector → Idioma): en español, en español; en cualquier otro, en inglés. Los textos están en el código en español y `T("…")` los traduce con la tabla de `apps/pockit/en.h`.
 
@@ -26,6 +26,14 @@ Y aparte, con su propio icono para abrirlo de un toque, el **Modo bolsillo**: m�
 Tus notas, chats y lo que Pockit sabe de cada libro son texto, en una carpeta `Pockit/` del lector. Si lo enlazas con Dropbox desde [pockit.yous.dev](https://pockit.yous.dev) (por cable, en Tu lector → Apps), Pockit los sincroniza por su cuenta con la carpeta `/Pockit` de tu Dropbox al abrirse, al volver al Inicio y al cerrarse, si la wifi está encendida (`nube.c`). Lo que cambia en un solo sitio se copia al otro; si cambia en los dos, se quedan las dos versiones; lo borrado va a la papelera de Dropbox o a `system/config/pockit/papelera`. La sincronización de Dropbox del propio lector no sirve para esto: solo sabe subir archivos nuevos (si uno cambia, sube una copia «(1)» y da error).
 
 Cada libro se reconoce por su título, no por su archivo: si lo borras, lo mueves o bajas otra edición, sus resúmenes, sus personajes y tus notas siguen ahí, y la ficha guarda sus datos aunque ya no esté en el lector.
+
+## Tus otros lectores (CrossPoint, KOReader)
+
+Pockit es también el puente entre el PocketBook y los mini lectores con [CrossPoint](https://github.com/crosspoint-reader/crosspoint-reader) (o KOReader). Usa el protocolo de sincronización de KOReader con una cuenta de [CrossPoint Sync](https://sync.crosspointreader.com) (`lectores.c`): al cerrar un libro y al abrir Pockit, si hay wifi, manda tu página y tus subrayados con sus notas, y trae la página a la que llegaste en el otro lector, los libros terminados y los días leídos. Un libro es el mismo en todos si se llama igual (el documento es el MD5 del nombre del archivo).
+
+- **Dropbox** guarda solo los libros: la biblioteca de `/Pockit/Biblioteca`, que el mini lector baja con su complemento de solo lectura (lo instala [pockit.yous.dev](https://pockit.yous.dev) por cable).
+- **Tu cuenta** guarda la lectura: página, terminados, días, subrayados y notas. Las notas también se escriben desde la web.
+- **Si pierdes un lector**, desconecta Pockit en Dropbox → Ajustes → Apps conectadas y cambia la contraseña de tu cuenta.
 
 ## Pockit AI, sin reclamar tu atención
 
