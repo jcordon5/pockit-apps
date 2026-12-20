@@ -11,7 +11,7 @@
 #ifndef POCKIT_H
 #define POCKIT_H
 
-#define POCKIT_VERSION "2.15.2"
+#define POCKIT_VERSION "2.16.0"
 
 enum { MOD_HOME, MOD_LECTURA, MOD_CUADERNO, MOD_IA, MOD_FONDOS, MOD_AJUSTES, MOD_COUNT };
 
@@ -75,6 +75,24 @@ int pockit_books_index(void (*progress)(const char *msg));   /* tras sincronizar
 void pockit_books_scan(void);               /* al cerrar: que el lector busque los que falten */
 void pockit_marks_merge(void);              /* rehace subrayados.md con los de todos tus lectores */
 void pockit_shelf_report(void);
+/* Tus catálogos OPDS (opds.c): los pone la web; Pockit los lee como cualquier lector OPDS */
+typedef struct { char name[120], url[1024], user[120], pass[200], search[1024]; } OpdsCatalog;
+typedef struct { char title[300], author[200], summary[2000], cover[1100], download[1100], type[100], nav[1100]; int pub, resolved; long length; } OpdsEntry;
+typedef struct { char title[300], next[1300], search[1300]; int search_is_template; OpdsEntry *e; int n, cap; } OpdsFeed;
+int opds_catalogs(OpdsCatalog *out, int max);
+int opds_fetch(const OpdsCatalog *c, const char *url, OpdsFeed *f, char *err, size_t n);   /* añade sus entradas a f */
+int opds_parse(const char *xml, long len, const char *base, OpdsFeed *f);
+void opds_free(OpdsFeed *f);
+void opds_resolve(const char *base, const char *href, char *out, size_t n);
+int opds_search_url(const OpdsCatalog *c, const OpdsFeed *f, const char *q, char *out, size_t n);
+int opds_cover(const OpdsCatalog *c, const char *url, char *path, size_t n);
+int opds_cover_local(const char *url, char *path, size_t n);
+int opds_download(const OpdsCatalog *c, const OpdsEntry *e, char *path, size_t pn, char *err, size_t n);
+void opds_tidy(void);
+int opds_online(int may_ask);
+int opds_path(const OpdsCatalog *c, const OpdsEntry *e, char *path, size_t pn);   /* 1 si ya está en el lector */
+void opds_resolve_entry(const OpdsCatalog *c, OpdsEntry *e);
+int opds_best(const OpdsFeed *f, const char *title);   /* en la página de un libro, la entrada que bajar (-1 si no hay) */
 /* Tus otros lectores (lectores.c): la página por la que vas, con el protocolo abierto kosync */
 int lectores_configured(void);                             /* 1 si pockit.yous.dev dejó la cuenta */
 int lectores_sync(char *out, size_t n);                    /* sube lo leído aquí y trae lo leído allí; 1 si fue bien */

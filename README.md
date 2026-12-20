@@ -33,6 +33,7 @@ Pockit es también el puente entre el PocketBook y los mini lectores con [CrossP
 
 - **Dropbox** guarda solo los libros: la biblioteca de `/Pockit/Biblioteca`, que el mini lector baja con su complemento de solo lectura (lo instala [pockit.yous.dev](https://pockit.yous.dev) por cable).
 - **Tu cuenta** guarda la lectura: página, terminados, días, subrayados y notas. Las notas también se escriben desde la web.
+- **Tus catálogos OPDS** (Gutenberg, tu Calibre, los de tu cuenta de CrossPoint Sync con CrossPaper…) se exploran y se bajan desde Lectura → Libros → Catálogos (`opds.c`). Los pasa la web por cable a `system/config/pockit/catalogos.json`; lo que bajas va a `Pockit/Biblioteca/<catálogo>/` y entra en la biblioteca del lector. La contraseña de un catálogo solo se manda a su propio servidor.
 - **Si pierdes un lector**, desconecta Pockit en Dropbox → Ajustes → Apps conectadas y cambia la contraseña de tu cuenta.
 
 ## Pockit AI, sin reclamar tu atención
@@ -84,6 +85,7 @@ Usa el emulador x86‑64 que trae el SDK de PocketBook y datos de ejemplo con li
 - **C contra InkView**, la librería con la que PocketBook hace sus apps. No hay root ni se modifica el sistema: las apps viven en `applications/`, tus datos en `Pockit/` (o en la carpeta de Dropbox) y la caché en `system/config/pockit`.
 - **`apps/pockit`**: una sola app con módulos (`pockit.h`); `main.c` reparte los eventos de InkView al módulo activo.
 - **Lectura** solo lee las bases de datos del lector; el estado del vocabulario y la caché de la IA van a archivos propios.
+- **`apps/pockit/opds.c`**: catálogos OPDS con curl (Atom, OpenSearch, portadas en caché, el ePub más completo de cada libro). Se prueba en el Mac con `tests/opds_test.c`.
 - **`apps/pockit/datos.c`**: dónde viven tus datos, la mudanza a Dropbox, las etiquetas y la identidad de cada libro.
 - **`common/`**: `md.h` (Markdown), `ai.h` (proveedor compatible con OpenAI, precios y gasto), `json.h`, `epub.h` (texto, posición y personajes sin IA) y `stb_image.h` (dominio público: fondos y descompresión de los ePub).
 

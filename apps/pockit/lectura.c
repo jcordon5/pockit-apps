@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -765,9 +766,21 @@ static void bar(int x, int y, int w, int h, double p)
 }
 
 /* Portada escalada dentro de w×h; si no hay, un rectángulo con la inicial. */
+/* PNG o JPEG (las portadas de los catálogos suelen venir en JPEG), según sus primeros bytes */
+static ibitmap *load_img(const char *path, int w, int h)
+{
+    unsigned char m[4] = { 0 };
+    FILE *f = path && path[0] ? fopen(path, "rb") : NULL;
+    if (!f) return NULL;
+    if (fread(m, 1, 4, f) != 4) m[0] = 0;
+    fclose(f);
+    if (m[0] == 0xFF && m[1] == 0xD8) return LoadJPEG(path, w, h, 100, 100, 1);
+    return LoadPNG(path, 0);
+}
+
 static void cover(const Book *b, int x, int y, int w, int h)
 {
-    ibitmap *bm = LoadPNG(b->cover, 0);
+    ibitmap *bm = load_img(b->cover, w, h);
     if (bm) {
         double s = (double)w / bm->width < (double)h / bm->height ? (double)w / bm->width : (double)h / bm->height;
         int cw = bm->width * s, ch = bm->height * s;
@@ -1149,6 +1162,9 @@ static void pill(int x, int y, int w, int h, const char *text, int on)
     DrawTextRect(x, y, w, h, text, ALIGN_CENTER | VALIGN_MIDDLE | DOTS);
 }
 
+static int cats_load(void);
+static int lcat_x, lcat_w;
+static void cat_start(void);
 static void draw_lib_bar(void)
 {
     /* buscar: arriba a la derecha, junto al título */
@@ -1160,6 +1176,15 @@ static void draw_lib_bar(void)
     if (ws > (W - 2 * M) / 2) ws = (W - 2 * M) / 2;
     lchip_x[LF_COUNT] = W - M - ws; lchip_w[LF_COUNT] = ws;
     pill(W - M - ws, 104, ws, 62, search, lquery[0] != 0);
+    /* tus catálogos OPDS, si la web dejó alguno */
+    lcat_w = 0;
+    if (cats_load() > 0) {
+        SetFont(f_small, BLACK);
+        lcat_w = StringWidth(T("Catálogos")) + 48;
+        if (lcat_w < 170) lcat_w = 170;
+        lcat_x = W - M - ws - 16 - lcat_w;
+        pill(lcat_x, 104, lcat_w, 62, T("Catálogos"), 0);
+    }
     /* filtros: todos del mismo ancho; si el texto no cabe, letra menor */
     int y = TOP + 2, h = 56, gap = 12, w = (W - 2 * M - gap * (LF_COUNT - 1)) / LF_COUNT;
     for (int i = 0; i < LF_COUNT; i++) {
@@ -2133,10 +2158,384 @@ static void prepare_detail(void)
     if (dtab == D_NOTAS) { load_book_notes(); load_expl(); }
 }
 
+/* ---------- Catálogos OPDS (opds.c): explorar, buscar y bajar libros ----------
+ * Se entra desde Libros («Catálogos», solo si la web dejó alguno). Cada nivel que se abre se guarda
+ * entero, con sus páginas ya leídas, para volver atrás sin esperar. */
+#define MAX_CATS 12
+#define CAT_DEPTH 10
+#define CAT_TOP 250
+static OpdsCatalog cats[MAX_CATS];
+static int ncats = -1;
+static int cat_args = -1, cat_arg[2];
+static int cat_on;                 /* 0 no; 1 la lista de tus catálogos; 2 dentro de uno */
+static int cat_i, cdepth, csheet = -1, cpill_x, cpill_w, cats_page;
+static OpdsFeed sfeed[CAT_DEPTH];
+static int spage[CAT_DEPTH];
+static char stitle[CAT_DEPTH][300];
+static char ckbd[200];
+#define CF (sfeed[cdepth - 1])
+
+static int cats_load(void) { if (ncats < 0) ncats = opds_catalogs(cats, MAX_CATS); return ncats; }
+static int cat_has_pub(void)
+{
+    if (cat_on != 2) return 0;
+    for (int i = 0; i < CF.n; i++) if (CF.e[i].pub) return 1;
+    return 0;
+}
+static int cat_row_h(void) { return cat_has_pub() ? BOOK_ROW : 130; }
+static int cat_rows(void) { int r = (H - PAGER_H - CAT_TOP) / cat_row_h(); return r < 1 ? 1 : r; }
+
+static void cat_close_all(void) { while (cdepth) opds_free(&sfeed[--cdepth]); }
+
+/* Abre una dirección del catálogo como un nivel más */
+static int cat_push(const char *url, const char *title)
+{
+    if (!opds_online(1)) { draw(); Message(ICON_WARNING, T("Catálogos"), T("No hay conexión. Activa la wifi y vuelve a intentarlo."), 4000); return 0; }
+    busy(T("Abriendo el catálogo…"));
+    OpdsFeed f = { 0 };
+    char err[300];
+    if (!opds_fetch(&cats[cat_i], url, &f, err, sizeof err)) { opds_free(&f); draw(); Message(ICON_WARNING, cats[cat_i].name, err, 5000); return 0; }
+    if (cdepth == CAT_DEPTH) opds_free(&sfeed[--cdepth]);
+    sfeed[cdepth] = f;
+    spage[cdepth] = 0;
+    snprintf(stitle[cdepth], sizeof stitle[0], "%s", title && title[0] ? title : f.title[0] ? f.title : cats[cat_i].name);
+    cdepth++;
+    cat_on = 2;
+    csheet = -1;
+    return 1;
+}
+
+static void cat_open(int i)
+{
+    cat_close_all();
+    cat_i = i;
+    cat_push(cats[i].url, cats[i].name);
+    if (!cdepth) cat_on = ncats > 1 ? 1 : 0;
+}
+
+static void cat_start(void)
+{
+    static int tidied;
+    if (!tidied++) opds_tidy();   /* las portadas guardadas, que no crezcan sin fin */
+    cats_load();
+    if (ncats == 1) cat_open(0);
+    else if (ncats > 1) { cat_on = 1; cats_page = 0; }
+}
+
+static void cat_back(void)
+{
+    if (csheet >= 0) csheet = -1;
+    else if (cdepth > 1) opds_free(&sfeed[--cdepth]);
+    else { cat_close_all(); cat_on = cat_on == 2 && ncats > 1 ? 1 : 0; }
+    draw();
+}
+
+static void cat_back_label(char *out, size_t n)
+{
+    if (csheet >= 0) snprintf(out, n, "‹ %s", stitle[cdepth - 1]);
+    else if (cat_on == 2 && cdepth > 1) snprintf(out, n, "‹ %s", stitle[cdepth - 2]);
+    else if (cat_on == 2 && ncats > 1) snprintf(out, n, "%s", T("‹ Catálogos"));
+    else snprintf(out, n, "%s", T("‹ Libros"));
+}
+
+/* Portada desde un archivo PNG o JPEG, escalada dentro de w×h */
+static int img_cover(const char *path, const char *title, int x, int y, int w, int h)
+{
+    Book tmp = { 0 };
+    tmp.title = (char *)(title && title[0] ? title : "?");
+    tmp.cover = (char *)(path ? path : "");
+    cover(&tmp, x, y, w, h);
+    return 1;
+}
+
+static void cat_pager(int page, int pages, int more)
+{
+    if (pages <= 1 && !more) return;   /* more: el servidor tiene más páginas; el total no se sabe */
+    int y = H - PAGER_H;
+    DrawLine(M, y, W - M, y, LINE);
+    char mid[40];
+    if (more) snprintf(mid, sizeof mid, T("Página %d"), page + 1); else snprintf(mid, sizeof mid, T("%d de %d"), page + 1, pages);
+    SetFont(f_small, SOFT);
+    DrawTextRect(0, y, W, PAGER_H, mid, ALIGN_CENTER | VALIGN_MIDDLE);
+    SetFont(f_head, page > 0 ? BLACK : LINE);
+    DrawTextRect(M, y, W / 3, PAGER_H, T("‹ Anterior"), ALIGN_LEFT | VALIGN_MIDDLE);
+    SetFont(f_head, page + 1 < pages || more ? BLACK : LINE);
+    DrawTextRect(W - M - W / 3, y, W / 3, PAGER_H, T("Siguiente ›"), ALIGN_RIGHT | VALIGN_MIDDLE);
+}
+
+static void chevron(int y, int h)
+{
+    SetFont(f_head, SOFT);
+    DrawTextRect(W - M - 40, y, 40, h, "›", ALIGN_RIGHT | VALIGN_MIDDLE);
+}
+
+static void cat_draw_list(void)
+{
+    char back[300];
+    cat_back_label(back, sizeof back);
+    SetFont(f_head, BLACK);
+    DrawString(M - 20, 42, back);
+    SetFont(f_title, BLACK);
+    DrawString(M, 110, T("Catálogos"));
+    SetFont(f_small, SOFT);
+    DrawTextRect(M, 186, W - 2 * M, 40, T("Tus bibliotecas en línea. Se ponen desde la web."), ALIGN_LEFT | DOTS);
+    int per = (H - PAGER_H - CAT_TOP) / 130, from = cats_page * per, y = CAT_TOP;
+    for (int i = from; i < ncats && i < from + per; i++, y += 130) {
+        char host[300];
+        const char *h = strstr(cats[i].url, "://");
+        snprintf(host, sizeof host, "%s", h ? h + 3 : cats[i].url);
+        host[strcspn(host, "/?")] = 0;
+        SetFont(f_bold, BLACK);
+        DrawTextRect(M, y + 14, W - 2 * M - 60, 50, cats[i].name, ALIGN_LEFT | DOTS);
+        SetFont(f_small, SOFT);
+        DrawTextRect(M, y + 64, W - 2 * M - 60, 40, host, ALIGN_LEFT | DOTS);
+        chevron(y, 120);
+        DrawLine(M, y + 124, W - M, y + 124, LINE);
+    }
+    int pages = (ncats + per - 1) / per;
+    cat_pager(cats_page, pages, 0);
+}
+
+static const char *cat_search_label(void) { return T("Buscar"); }
+static int cat_can_search(void) { return cat_on == 2 && (CF.search[0] || cats[cat_i].search[0]); }
+
+static void cat_draw_feed(void)
+{
+    char back[300];
+    cat_back_label(back, sizeof back);
+    SetFont(f_head, BLACK);
+    DrawString(M - 20, 42, back);
+    cpill_w = 0;
+    int tw = W - 2 * M;
+    if (cat_can_search()) {
+        SetFont(f_small, BLACK);
+        cpill_w = StringWidth(cat_search_label()) + 48;
+        if (cpill_w < 170) cpill_w = 170;
+        cpill_x = W - M - cpill_w;
+        pill(cpill_x, 104, cpill_w, 62, cat_search_label(), 0);
+        tw -= cpill_w + 24;
+    }
+    SetFont(f_htitle, BLACK);
+    DrawTextRect(M, 108, tw, 64, stitle[cdepth - 1], ALIGN_LEFT | VALIGN_MIDDLE | DOTS);
+    OpdsFeed *f = &CF;
+    SetFont(f_small, SOFT);
+    DrawTextRect(M, 186, W - 2 * M, 40, cdepth > 1 ? cats[cat_i].name : cat_has_pub() ? T("Toca un libro para verlo y bajarlo.") : T("Elige por dónde empezar."), ALIGN_LEFT | DOTS);
+    int per = cat_rows(), rh = cat_row_h(), from = spage[cdepth - 1] * per, y = CAT_TOP, pubs = cat_has_pub();
+    if (!f->n) { SetFont(f_body, SOFT); DrawTextRect(M, y + 20, W - 2 * M, 200, T("Aquí no hay nada todavía."), ALIGN_LEFT); }
+    for (int i = from; i < f->n && i < from + per; i++, y += rh) {
+        OpdsEntry *e = &f->e[i];
+        if (pubs) {
+            int tx = M + 140, tw2 = W - M - tx;
+            if (e->pub || e->download[0]) {
+                char cp[400] = "";   /* si ya está guardada, al momento; si no, después (cat_fill_covers) */
+                if (!e->cover[0] || !opds_cover_local(e->cover, cp, sizeof cp)) cp[0] = 0;
+                img_cover(cp, e->title, M, y, 110, 165);
+            } else tx = M, tw2 = W - 2 * M - 60;
+            SetFont(f_bold, BLACK);
+            DrawTextRect(tx, y, tw2, 50, e->title, ALIGN_LEFT | DOTS);
+            SetFont(f_small, SOFT);
+            DrawTextRect(tx, y + 50, tw2, 40, e->author[0] ? e->author : " ", ALIGN_LEFT | DOTS);
+            if (e->summary[0] && strcmp(e->summary, e->author)) DrawTextRect(tx, y + 96, tw2, 70, e->summary, ALIGN_LEFT | DOTS);
+            if (!e->pub && !e->download[0]) chevron(y, 165);
+            DrawLine(M, y + rh - 18, W - M, y + rh - 18, LINE);
+        } else {
+            SetFont(f_bold, BLACK);
+            DrawTextRect(M, y + 14, W - 2 * M - 60, 50, e->title, ALIGN_LEFT | DOTS);
+            SetFont(f_small, SOFT);
+            DrawTextRect(M, y + 64, W - 2 * M - 60, 40, e->summary[0] ? e->summary : " ", ALIGN_LEFT | DOTS);
+            chevron(y, 120);
+            DrawLine(M, y + 124, W - M, y + 124, LINE);
+        }
+    }
+    int pages = (f->n + per - 1) / per;
+    cat_pager(spage[cdepth - 1], pages ? pages : 1, f->next[0] != 0);
+}
+
+/* Tras pintar: las portadas de la página, una a una (y los libros que solo traen su página, se leen) */
+static void cat_fill_covers(void)
+{
+    if (cat_on != 2 || csheet >= 0 || !cat_has_pub()) return;
+    OpdsFeed *f = &CF;
+    int per = cat_rows(), rh = cat_row_h(), from = spage[cdepth - 1] * per, y = CAT_TOP;
+    for (int i = from; i < f->n && i < from + per; i++, y += rh) {
+        OpdsEntry *e = &f->e[i];
+        if (!e->pub && !e->download[0]) continue;
+        char path[400];
+        int painted = e->cover[0] && opds_cover_local(e->cover, path, sizeof path);   /* ya salió al pintar */
+        if (!e->resolved && !e->download[0]) {
+            opds_resolve_entry(&cats[cat_i], e);
+            if (e->author[0]) {   /* el autor, si venía en su página */
+                FillArea(M + 140, y + 50, W - 2 * M - 140, 40, WHITE);
+                SetFont(f_small, SOFT);
+                DrawTextRect(M + 140, y + 50, W - 2 * M - 140, 40, e->author, ALIGN_LEFT | DOTS);
+                PartialUpdate(M + 140, y + 50, W - 2 * M - 140, 40);
+            }
+        }
+        e->resolved = 1;
+        if (!painted && e->cover[0] && opds_cover(&cats[cat_i], e->cover, path, sizeof path)) {
+            FillArea(M, y, 110, 165, WHITE);
+            img_cover(path, e->title, M, y, 110, 165);
+            PartialUpdate(M, y, 110, 165);
+        }
+    }
+}
+
+/* ---- la ficha de un libro del catálogo ---- */
+static void size_text(long b, char *out, size_t n)
+{
+    if (b <= 0) out[0] = 0;
+    else if (b < 1024 * 1024) snprintf(out, n, "%ld KB", (b + 1023) / 1024);
+    else snprintf(out, n, "%.1f MB", b / 1048576.0);
+}
+
+static int sheet_btn_y(void) { return 120 + 450 - 96; }
+
+static void cat_draw_sheet(void)
+{
+    OpdsEntry *e = &CF.e[csheet];
+    char back[300];
+    cat_back_label(back, sizeof back);
+    SetFont(f_head, BLACK);
+    DrawString(M - 20, 42, back);
+    char path[400] = "";
+    if (!(e->cover[0] && opds_cover(&cats[cat_i], e->cover, path, sizeof path))) path[0] = 0;
+    img_cover(path, e->title, M, 120, 300, 450);
+    int tx = M + 340, tw = W - M - tx;
+    SetFont(f_htitle, BLACK);
+    int th = TextRectHeight(tw, e->title, 0);
+    if (th > 168) th = 168;
+    DrawTextRect(tx, 116, tw, th, e->title, ALIGN_LEFT | DOTS);
+    SetFont(f_body, SOFT);
+    DrawTextRect(tx, 124 + th, tw, 88, e->author[0] ? e->author : " ", ALIGN_LEFT | DOTS);
+    char kind[80], sz[24], info[120];
+    size_text(e->length, sz, sizeof sz);
+    char where[1300];
+    int have = e->download[0] && opds_path(&cats[cat_i], e, where, sizeof where);
+    const char *ext = strrchr(where, '.');
+    snprintf(kind, sizeof kind, "%s", ext && e->download[0] ? ext + 1 : "");
+    for (char *k = kind; *k; k++) *k = toupper((unsigned char)*k);
+    if (!strcmp(kind, "EPUB")) snprintf(kind, sizeof kind, "ePub");
+    snprintf(info, sizeof info, "%s%s%s", kind, kind[0] && sz[0] ? "  ·  " : "", sz);
+    SetFont(f_small, SOFT);
+    DrawTextRect(tx, sheet_btn_y() - 56, tw, 40, info[0] ? info : " ", ALIGN_LEFT | DOTS);
+    int by = sheet_btn_y(), bh = 96;
+    if (!e->download[0]) {
+        DrawRect(tx, by, tw, bh, LINE);
+        SetFont(f_body, SOFT);
+        DrawTextRect(tx, by, tw, bh, T("No se puede bajar"), ALIGN_CENTER | VALIGN_MIDDLE);
+    } else if (have) {
+        FillArea(tx, by, tw, bh, BLACK);
+        SetFont(f_bold, WHITE);
+        DrawTextRect(tx, by, tw, bh, T("Leer ahora"), ALIGN_CENTER | VALIGN_MIDDLE);
+        SetFont(f_small, SOFT);
+        DrawTextRect(tx, by + bh + 10, tw, 40, T("Ya está en tu biblioteca"), ALIGN_LEFT | DOTS);
+    } else {
+        FillArea(tx, by, tw, bh, BLACK);
+        SetFont(f_bold, WHITE);
+        DrawTextRect(tx, by, tw, bh, T("Descargar"), ALIGN_CENTER | VALIGN_MIDDLE);
+    }
+    if (e->summary[0] && strcmp(e->summary, e->author)) {
+        SetFont(f_body, BLACK);
+        DrawTextRect(M, 640, W - 2 * M, H - 640 - 50, e->summary, ALIGN_LEFT | DOTS);
+    }
+}
+
+static void cat_sheet_tap(int x, int y)
+{
+    OpdsEntry *e = &CF.e[csheet];
+    int tx = M + 340, by = sheet_btn_y();
+    if (x < tx || y < by || y > by + 96 || !e->download[0]) return;
+    char path[1300], err[300], msg[400];
+    if (opds_path(&cats[cat_i], e, path, sizeof path)) {
+#ifndef EMULATOR
+        OpenBook(path, "", 0);
+#endif
+        return;
+    }
+    if (!opds_online(1)) { Message(ICON_WARNING, cats[cat_i].name, T("No hay conexión. Activa la wifi y vuelve a intentarlo."), 4000); return; }
+    snprintf(msg, sizeof msg, T("Bajando «%s»…"), e->title);
+    busy(msg);
+    if (!opds_download(&cats[cat_i], e, path, sizeof path, err, sizeof err)) { draw(); Message(ICON_WARNING, cats[cat_i].name, err, 5000); return; }
+    int scanned = pockit_books_index(busy);   /* a la biblioteca del lector */
+    pockit_shelf_report();
+    reload_all();
+    draw();
+    if (scanned) FullUpdate();
+}
+
+static void cat_on_search(char *text)
+{
+    if (!text || !text[0]) { draw(); return; }
+    char url[1300];
+    if (!opds_search_url(&cats[cat_i], &CF, text, url, sizeof url)) { draw(); Message(ICON_WARNING, cats[cat_i].name, T("Este catálogo no deja buscar."), 4000); return; }
+    char title[260];
+    snprintf(title, sizeof title, "«%s»", text);
+    cat_push(url, title);
+    draw();
+}
+
+static void cat_open_entry(int i)
+{
+    OpdsEntry *e = &CF.e[i];
+    if (e->pub || e->download[0]) {
+        if (!e->download[0] && !e->resolved) { busy(T("Abriendo el libro…")); opds_resolve_entry(&cats[cat_i], e); }
+        csheet = i;
+    } else if (e->nav[0]) cat_push(e->nav, e->title);
+    draw();
+}
+
+static void cat_page(int dir)
+{
+    if (cat_on == 1) {
+        int per = (H - PAGER_H - CAT_TOP) / 130, pages = (ncats + per - 1) / per;
+        if (dir > 0 && cats_page + 1 < pages) cats_page++; else if (dir < 0 && cats_page > 0) cats_page--; else return;
+        draw();
+        return;
+    }
+    if (csheet >= 0) return;
+    int per = cat_rows(), *pg = &spage[cdepth - 1];
+    if (dir < 0) { if (*pg > 0) { (*pg)--; draw(); } return; }
+    if ((*pg + 2) * per > CF.n && CF.next[0]) {   /* la siguiente página del servidor, antes de que haga falta */
+        char next[1300], err[300];
+        snprintf(next, sizeof next, "%s", CF.next);
+        if ((*pg + 1) * per >= CF.n) busy(T("Cargando…"));
+        if (opds_online(1) && !opds_fetch(&cats[cat_i], next, &CF, err, sizeof err)) { CF.next[0] = 0; Message(ICON_WARNING, cats[cat_i].name, err, 4000); }
+    }
+    if ((*pg + 1) * per < CF.n) (*pg)++;
+    draw();
+}
+
+static void cat_tap(int x, int y)
+{
+    if (y < 100 && x < W / 2) { cat_back(); return; }
+    if (y > H - PAGER_H) { cat_page(x > W / 2 ? 1 : -1); return; }
+    if (cat_on == 1) {
+        int per = (H - PAGER_H - CAT_TOP) / 130, k = (y - CAT_TOP) / 130, i = cats_page * per + k;
+        if (y >= CAT_TOP && k < per && i < ncats) { cat_open(i); draw(); }
+        return;
+    }
+    if (csheet >= 0) { cat_sheet_tap(x, y); return; }
+    if (cpill_w && y >= 94 && y < 180 && x >= cpill_x) {
+        ckbd[0] = 0;
+        OpenKeyboard(T("Buscar en el catálogo"), ckbd, sizeof ckbd - 1, KBD_NORMAL | KBD_NOEVTSHOW, cat_on_search);
+        return;
+    }
+    int per = cat_rows(), k = (y - CAT_TOP) / cat_row_h(), i = spage[cdepth - 1] * per + k;
+    if (y >= CAT_TOP && k < per && i < CF.n) cat_open_entry(i);
+}
+
+static void cat_draw(void)
+{
+    if (cat_on == 1) cat_draw_list();
+    else if (csheet >= 0) cat_draw_sheet();
+    else cat_draw_feed();
+}
+
 static void draw(void)
 {
     prepare_detail();
     ClearScreen();
+    if (cat_on) { cat_draw(); refresh(); cat_fill_covers(); return; }
     if (error_msg[0]) {
         header(T("Tu lectura"), NULL);
         SetFont(f_body, BLACK);
@@ -2156,6 +2555,7 @@ static void draw(void)
 
 static void page(int dir)
 {
+    if (cat_on) { cat_page(dir); return; }
     int *pg = detail >= 0 ? &detail_page : &page_of[tab];
     if (detail < 0 && tab == ACTIVIDAD) {
         cal_month += dir; cal_day = 0;
@@ -2174,6 +2574,7 @@ static void open_detail(int i) { detail = i; detail_page = 0; dtab = D_DONDE; dr
 
 static void tap(int x, int y)
 {
+    if (cat_on) { cat_tap(x, y); return; }
     if (detail >= 0) {   /* la ficha: «‹ Libros», pestañas, páginas */
         if (y < 100 && x < W / 3) { detail = -1; draw(); return; }
         if (y > pager_y()) { page(x > W / 2 ? 1 : -1); return; }
@@ -2213,6 +2614,7 @@ static void tap(int x, int y)
             break;
         }
         if (y >= 94 && y < 180) {   /* buscar */
+            if (lcat_w && x >= lcat_x && x < lcat_x + lcat_w) { cat_start(); draw(); break; }
             if (x >= lchip_x[LF_COUNT]) {
                 if (lquery[0]) { lquery[0] = 0; page_of[LIBROS] = 0; draw(); }
                 else { lquery_kbd[0] = 0; OpenKeyboard(T("Buscar un libro"), lquery_kbd, sizeof lquery_kbd - 1, KBD_NORMAL | KBD_NOEVTSHOW, on_search); }
@@ -2266,6 +2668,15 @@ static int handler(int type, int par1, int par2)
         break;
     }
     case EVT_SHOW:
+        if (cat_args >= 0) {   /* emulador: abrir los catálogos y las entradas pedidas */
+            int n = cat_args;
+            cat_args = -1;
+            cat_start();
+            for (int i = 0; i < n && i < 2; i++) {
+                if (cat_on == 1 && cat_arg[i] < ncats) cat_open(cat_arg[i]);
+                else if (cat_on == 2 && cat_arg[i] < CF.n) { cat_open_entry(cat_arg[i]); if (csheet >= 0) break; }
+            }
+        }
         draw();
         break;
     case EVT_POINTERUP:
@@ -2273,7 +2684,8 @@ static int handler(int type, int par1, int par2)
         return 1;
     case EVT_KEYPRESS:
         if (par1 == IV_KEY_BACK || par1 == IV_KEY_HOME || par1 == IV_KEY_MENU) {
-            if (detail >= 0) { detail = -1; draw(); } else CloseApp();
+            if (cat_on) cat_back();
+            else if (detail >= 0) { detail = -1; draw(); } else CloseApp();
             return 1;
         }
         if (par1 == IV_KEY_NEXT || par1 == IV_KEY_NEXT2 || par1 == IV_KEY_DOWN || par1 == IV_KEY_RIGHT) { page(1); return 1; }
@@ -2429,6 +2841,11 @@ void lectura_args(int argc, char *argv[])
 {
     /* para las capturas del emulador: «lectura <pestaña> [libro [pestaña de la ficha [nombre abierto]]]» */
     if (argc > 1) tab = atoi(argv[1]);
+    if (argc > 2 && tab == LIBROS && !strcmp(argv[2], "cat")) {   /* «lectura 2 cat [entrada [entrada]]»: los catálogos */
+        cat_args = argc - 3;
+        for (int i = 0; i < 2 && i < argc - 3; i++) cat_arg[i] = atoi(argv[3 + i]);
+        return;
+    }
     if (argc > 2 && tab == LIBROS) detail = atoi(argv[2]);
     if (argc > 3 && tab == LIBROS) dtab = atoi(argv[3]);
     if (argc > 4 && tab == LIBROS) p_open = atoi(argv[4]), people_for = detail;
