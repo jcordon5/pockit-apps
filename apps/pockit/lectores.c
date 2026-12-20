@@ -15,7 +15,8 @@
  *  - Gana el más reciente. Lo que trae no se vuelve a subir.
  *  - Subrayados: con crosspoint-sync, los tuyos (con su nota y su color) van a tu cuenta, donde los
  *    ven tus otros lectores y pockit.yous.dev. Los que borras aquí se borran allí. Lo que subrayas en
- *    otro lector se escribe en el PocketBook (ks_pull_marks). Las palabras sueltas no suben: son vocabulario.
+ *    otro lector se escribe en el PocketBook (ks_pull_marks). Una palabra suelta viaja como cualquier subrayado
+ *    (sin la definición del diccionario); Pockit y la web solo la enseñan aparte, como vocabulario.
  */
 #ifndef KOSYNC_TEST
 #include "inkview.h"
@@ -508,7 +509,7 @@ static int ks_pull_marks(sqlite3 *books, const KsCfg *c, int *code)
         json_str(s, &t[kd], doc, sizeof doc);
         KsPulled *p = ks_pulled_by_id(id);
         if (p) { p->live = 1; continue; }
-        if (!strncmp(id, "pb-", 3) || strlen(doc) != 32 || !ks_epub_for(doc)) continue;
+        if (!strncmp(id, "pb-", 3) || !strncmp(id, "pbw-", 4) || strlen(doc) != 32 || !ks_epub_for(doc)) continue;
         int seen = 0;
         for (int d = 0; d < nd && !seen; d++) seen = !strcmp(docs[d], doc);
         if (!seen) { docs = realloc(docs, (nd + 1) * sizeof *docs); snprintf(docs[nd++], 33, "%s", doc); }
@@ -542,7 +543,7 @@ static int ks_pull_marks(sqlite3 *books, const KsCfg *c, int *code)
             if (json_num_key(s, t, k, o, "deleted")) continue;
             char id[72];
             json_str(s, &t[ki], id, sizeof id);
-            if (!strncmp(id, "pb-", 3) || ks_pulled_by_id(id)) continue;
+            if (!strncmp(id, "pb-", 3) || !strncmp(id, "pbw-", 4) || ks_pulled_by_id(id)) continue;
             char begin[500], end[500];
             int spine = (int)json_num_key(s, t, k, o, "spine");
             if (po_range_cfi(b->path, spine, (long)json_num(s, &t[kso]), (long)json_num(s, &t[keo]), begin, end, sizeof begin)) continue;
@@ -676,21 +677,20 @@ static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
         for (int i = 0; i < nbk && !b; i++) if (bk[i].oid == parent) b = &bk[i];
         if (!b) continue;
         char *text = ks_plain(quote, 1);
-        /* palabras sueltas: vocabulario, se quedan en Pockit (lo que ya estaba en tu cuenta se retira de allí).
-         * Las traídas de otro lector no: retirarlas las borraría también allí. */
-        if (!ks_pulled_id(sq.integer(st, 7)) && ep_dict_word(text, anchor, note)) { free(text); continue; }
+        int def = ep_dict_def(anchor, note);   /* palabra guardada desde el diccionario: va la palabra, sin la definición */
         if (!text[0] || strlen(text) > 4000) { free(text); continue; }
         long created = 0;
         const char *cr = strstr(anchor, "\"created\"");
         if (cr && (cr = strchr(cr, ':'))) created = atol(cr + 1);
-        char *nt = note[0] ? ks_plain(note, note[0] == '{') : strdup("");
+        char *nt = note[0] && !def ? ks_plain(note, note[0] == '{') : strdup("");
         if (strlen(nt) > 4000) nt[4000] = 0;
         char key[4200], id[72], hex[33], h[36];
         snprintf(key, sizeof key, "%ld\t%s", created, text);
         md5_str(key, hex);
         const char *pid = ks_pulled_id(sq.integer(st, 7));   /* de otro lector: con su id de siempre */
         if (pid) snprintf(id, sizeof id, "%s", pid);
-        else snprintf(id, sizeof id, "pb-%s", hex);
+        /* las palabras, con su propio id: la 2.15.1 retiró algunas de tu cuenta y el servidor no revive un id borrado */
+        else snprintf(id, sizeof id, ep_dict_word(text, anchor, note) ? "pbw-%s" : "pb-%s", hex);
         snprintf(key, sizeof key, "%s\x1f%s\x1f%s\x1f" "2", text, nt, color);   /* 2: con su posición en el texto */
         md5_str(key, h);
         if (nt[0]) strcat(h, "+");
@@ -727,7 +727,7 @@ static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
                     /* una palabra suelta: el lector incluye la coma de detrás */
                     long cps = 0;
                     for (const unsigned char *u = (const unsigned char *)text; *u; u++) if ((*u & 0xC0) != 0x80) cps++;
-                    if (!strpbrk(text, " \t\n") && eo - so > cps) eo = so + cps;
+                    if (!def && !strpbrk(text, " \t\n") && eo - so > cps) eo = so + cps;   /* la del diccionario puede ser otra forma (hesitar/hesitaba) */
                 }
                 free(qb);
                 free(qe);
