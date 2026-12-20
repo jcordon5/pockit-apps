@@ -14,8 +14,8 @@
  *    explorer-3.db (books_settings), así que el libro se abre en esa página.
  *  - Gana el más reciente. Lo que trae no se vuelve a subir.
  *  - Subrayados: con crosspoint-sync, los tuyos (con su nota y su color) van a tu cuenta, donde los
- *    ven tus otros lectores y pockit.yous.dev. Los que borras aquí se borran allí. Solo suben: lo que
- *    subrayas en otro lector no se escribe en el PocketBook.
+ *    ven tus otros lectores y pockit.yous.dev. Los que borras aquí se borran allí. Lo que subrayas en
+ *    otro lector se escribe en el PocketBook (ks_pull_marks). Las palabras sueltas no suben: son vocabulario.
  */
 #ifndef KOSYNC_TEST
 #include "inkview.h"
@@ -676,7 +676,9 @@ static int ks_marks(sqlite3 *books, const KsCfg *c, int *code)
         for (int i = 0; i < nbk && !b; i++) if (bk[i].oid == parent) b = &bk[i];
         if (!b) continue;
         char *text = ks_plain(quote, 1);
-        if (ep_dict_word(text, anchor, note)) { free(text); continue; }   /* palabras del diccionario: se quedan en Pockit */
+        /* palabras sueltas: vocabulario, se quedan en Pockit (lo que ya estaba en tu cuenta se retira de allí).
+         * Las traídas de otro lector no: retirarlas las borraría también allí. */
+        if (!ks_pulled_id(sq.integer(st, 7)) && ep_dict_word(text, anchor, note)) { free(text); continue; }
         if (!text[0] || strlen(text) > 4000) { free(text); continue; }
         long created = 0;
         const char *cr = strstr(anchor, "\"created\"");
